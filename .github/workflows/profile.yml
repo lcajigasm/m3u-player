@@ -1,0 +1,92 @@
+name: Release screenshot
+on:
+  release:
+    types: [published]
+  workflow_run:
+    workflows: ["Tagged Release"]
+    types: [completed]
+  workflow_dispatch:
+  # Releases created by GITHUB_TOKEN do not emit a second workflow event.
+  schedule:
+    - cron: '43 */6 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: profile-${{ github.event.release.tag_name || 'latest' }}
+  cancel-in-progress: false
+jobs:
+  resolve:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release view ${TAG:+"$TAG"} --repo "$GITHUB_REPOSITORY" --json tagName,assets > release.json
+          if ! jq -e 'any(.assets[]; .name == "profile.png")' release.json; then
+            jq -r '"tag=" + .tagName' release.json >> "$GITHUB_OUTPUT"
+          fi
+  capture:
+    needs: resolve
+    if: needs.resolve.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ needs.resolve.outputs.tag }}
+          path: app
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Render the released application
+        working-directory: app
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci
+          cat > capture.cjs <<'JS'
+          const {app} = require('electron');
+          const fs = require('node:fs');
+          app.setPath('userData', fs.mkdtempSync(process.env.RUNNER_TEMP + '/player-'));
+          setTimeout(() => app.exit(1), 60000);
+          app.on('browser-window-created', (_, win) => {
+            win.webContents.once('did-finish-load', async () => {
+              if (!win.webContents.getURL().endsWith('/index.html')) return;
+              win.setSize(1360, 850);
+              await win.webContents.executeJavaScript('document.fonts.ready.then(() => true)');
+              await new Promise(resolve => setTimeout(resolve, 3000));
+              const image = await win.webContents.capturePage();
+              if (image.isEmpty()) return app.exit(1);
+              fs.writeFileSync('../profile.png', image.toPNG());
+              app.exit(0);
+            });
+          });
+          require('./main.js');
+          JS
+          xvfb-run -a -s '-screen 0 1600x1000x24' node_modules/.bin/electron --no-sandbox capture.cjs
+      - run: test -s profile.png && file profile.png | grep 'PNG image data'
+      - uses: actions/upload-artifact@v6
+        with:
+          name: screenshot
+          path: profile.png
+          if-no-files-found: error
+  publish:
+    needs: [resolve, capture]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: screenshot
+      - name: Attach the new screenshot without replacing existing assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: gh release upload "$TAG" profile.png --repo "$GITHUB_REPOSITORY"
